@@ -203,6 +203,8 @@ func GetFingerprint(name string) (fingerprint *utls.ClientHelloID) {
 var PresetFingerprints = map[string]*utls.ClientHelloID{
 	// Recommended preset options in GUI clients
 	"chrome":           &utls.HelloChrome_Auto,
+	"chromepq":         &utls.HelloChrome_120_PQ,
+	"chromepq_psk":     &utls.HelloChrome_115_PQ_PSK,
 	"firefox":          &utls.HelloFirefox_Auto,
 	"safari":           &utls.HelloSafari_Auto,
 	"ios":              &utls.HelloIOS_Auto,
