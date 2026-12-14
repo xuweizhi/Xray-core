@@ -66,12 +66,7 @@ func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *in
 
 	if !found {
 		transportConfig := streamSettings.ProtocolSettings.(*Config)
-		var xmuxConfig XmuxConfig
-		if transportConfig.Xmux != nil {
-			xmuxConfig = *transportConfig.Xmux
-		}
-
-		xmuxManager = NewXmuxManager(xmuxConfig, func() XmuxConn {
+		xmuxManager = NewXmuxManager(transportConfig.Xmux, func() XmuxConn {
 			return createHTTPClient(dest, streamSettings)
 		})
 		globalDialerMap[key] = xmuxManager
@@ -583,23 +578,22 @@ type uploadWriter struct {
 }
 
 func (w uploadWriter) Write(b []byte) (int, error) {
-	/*
-		capacity := int(w.maxLen - w.Len())
-		if capacity > 0 && capacity < len(b) {
-			b = b[:capacity]
+	var written int
+	for len(b) > 0 {
+		// WriteMultiBuffer transfers ownership. The reader may already have
+		// consumed or recycled the buffer when the call returns.
+		chunk := buf.New()
+		size := min(len(b), int(chunk.Available()), int(w.maxLen))
+		if size <= 0 {
+			chunk.Release()
+			return written, io.ErrShortWrite
 		}
-	*/
-
-	buffer := buf.MultiBufferContainer{}
-	common.Must2(buffer.Write(b))
-
-	var writed int
-	for _, buff := range buffer.MultiBuffer {
-		err := w.WriteMultiBuffer(buf.MultiBuffer{buff})
-		if err != nil {
-			return writed, err
+		common.Must2(chunk.Write(b[:size]))
+		if err := w.WriteMultiBuffer(buf.MultiBuffer{chunk}); err != nil {
+			return written, err
 		}
-		writed += int(buff.Len())
+		written += size
+		b = b[size:]
 	}
-	return writed, nil
+	return written, nil
 }

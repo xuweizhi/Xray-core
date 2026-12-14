@@ -12,10 +12,12 @@ func LineSeparator() string {
 	return "\n"
 }
 
-// GetAssetLocation searches for `file` in the env dir, the executable dir, and certain locations
+// GetAssetLocation searches the system only when no directory was specified.
 func GetAssetLocation(file string) string {
-	assetPath := NewEnvFlag(AssetLocation).GetValue(getExecutableDir)
-	defPath := filepath.Join(assetPath, file)
+	if dir := configuredAssetDir(); dir != "" {
+		return filepath.Join(dir, file)
+	}
+	defPath := filepath.Join(getExecutableDir(), file)
 	for _, p := range []string{
 		defPath,
 		filepath.Join("/usr/local/share/xray/", file),

@@ -90,3 +90,12 @@ func GetConfDirPath() string {
 	configPath := NewEnvFlag(ConfdirLocation).GetValue(func() string { return "" })
 	return configPath
 }
+
+// A configured directory is authoritative. Do not mix different releases
+// of routing data when only some files are present in the directory.
+func configuredAssetDir() string {
+	if dir := NewEnvFlag(AssetLocation).GetValue(func() string { return "" }); dir != "" {
+		return dir
+	}
+	return os.Getenv("V2RAY_LOCATION_ASSET")
+}

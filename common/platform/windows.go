@@ -11,8 +11,10 @@ func LineSeparator() string {
 
 // GetAssetLocation searches for `file` in the env dir and the executable dir
 func GetAssetLocation(file string) string {
-	assetPath := NewEnvFlag(AssetLocation).GetValue(getExecutableDir)
-	return filepath.Join(assetPath, file)
+	if dir := configuredAssetDir(); dir != "" {
+		return filepath.Join(dir, file)
+	}
+	return filepath.Join(getExecutableDir(), file)
 }
 
 // GetCertLocation searches for `file` in the env dir and the executable dir

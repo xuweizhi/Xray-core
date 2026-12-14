@@ -8,13 +8,13 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"sync"
+	"sync/atomic"
 
 	"github.com/apernet/quic-go/http3"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/signal/done"
 )
 
 // interface to abstract between use of browser dialer, vs net/http
@@ -32,7 +32,7 @@ type DialerClient interface {
 type DefaultDialerClient struct {
 	transportConfig *Config
 	client          *http.Client
-	closed          bool
+	closed          atomic.Bool
 	httpVersion     string
 	// pool of net.Conn, created using dialUploadConn
 	uploadRawPool  *sync.Pool
@@ -40,46 +40,54 @@ type DefaultDialerClient struct {
 }
 
 func (c *DefaultDialerClient) IsClosed() bool {
-	return c.closed
+	return c.closed.Load()
 }
 
 func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessionId string, body io.Reader, uploadOnly bool) (wrc io.ReadCloser, remoteAddr, localAddr net.Addr, err error) {
-	// this is done when the TCP/UDP connection to the server was established,
-	// and we can unblock the Dial function and print correct net addresses in
-	// logs
-	gotConn := done.New()
+	// A retry or redirect may run GotConn again after OpenStream returns.
+	// Publish the addresses only once, before unblocking the dialer.
+	gotConn := make(chan struct{})
+	var once sync.Once
+	publish := func(conn net.Conn) {
+		once.Do(func() {
+			if conn != nil {
+				remoteAddr = conn.RemoteAddr()
+				localAddr = conn.LocalAddr()
+			}
+			close(gotConn)
+		})
+	}
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GotConn: func(connInfo httptrace.GotConnInfo) {
-			remoteAddr = connInfo.Conn.RemoteAddr()
-			localAddr = connInfo.Conn.LocalAddr()
-			gotConn.Close()
-		},
+		GotConn: func(connInfo httptrace.GotConnInfo) { publish(connInfo.Conn) },
 	})
 
 	method := "GET" // stream-down
 	if body != nil {
 		method = c.transportConfig.GetNormalizedUplinkHTTPMethod() // stream-up/one
 	}
-	req, err := http.NewRequestWithContext(context.WithoutCancel(ctx), method, url, body)
+	requestCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	req, err := http.NewRequestWithContext(requestCtx, method, url, body)
 	if err != nil {
+		cancel()
 		errors.LogInfoInner(ctx, err, "failed to create HTTP request for "+url)
 		return nil, nil, nil, err
 	}
 	c.transportConfig.FillStreamRequest(req, sessionId, "")
 
-	wrc = &WaitReadCloser{Wait: make(chan struct{})}
+	stream := &WaitReadCloser{Wait: make(chan struct{}), cancel: cancel}
 	go func() {
 		resp, err := c.client.Do(req)
 		if err != nil {
-			if !uploadOnly { // stream-down is enough
-				c.closed = true
+			if !uploadOnly && requestCtx.Err() == nil { // a local close does not invalidate the shared client
+				c.closed.Store(true)
 				errors.LogInfoInner(ctx, err, "failed to "+method+" "+url)
 			}
-			gotConn.Close()
+			publish(nil)
 			common.Close(body)
-			wrc.Close()
+			stream.Close()
 			return
 		}
+		publish(nil)
 		if resp.StatusCode != 200 && !uploadOnly {
 			errors.LogInfo(ctx, "unexpected status ", resp.StatusCode)
 		}
@@ -87,14 +95,14 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close() // if it is called immediately, the upload will be interrupted also
 			common.Close(body)
-			wrc.Close()
+			stream.Close()
 			return
 		}
-		wrc.(*WaitReadCloser).Set(resp.Body)
+		stream.Set(resp.Body)
 	}()
 
-	<-gotConn.Wait()
-	return
+	<-gotConn
+	return stream, remoteAddr, localAddr, nil
 }
 
 func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessionId string, seqStr string, payload buf.MultiBuffer) error {
@@ -108,7 +116,7 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 	if c.httpVersion != "1.1" {
 		resp, err := c.client.Do(req)
 		if err != nil {
-			c.closed = true
+			c.closed.Store(true)
 			return err
 		}
 
@@ -148,7 +156,7 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 				if h1UploadConn.UnreadedResponsesCount > 0 {
 					resp, err := http.ReadResponse(h1UploadConn.RespBufReader, req)
 					if err != nil {
-						c.closed = true
+						c.closed.Store(true)
 						return fmt.Errorf("error while reading response: %s", err.Error())
 					}
 					io.Copy(io.Discard, resp.Body)
@@ -179,6 +187,7 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 
 // HTTP/1.1 and HTTP/2 will close itself, we only handle HTTP/3 here
 func (c *DefaultDialerClient) Close() error {
+	c.closed.Store(true)
 	transport := c.client.Transport
 	if h3Transport, ok := transport.(*http3.Transport); ok {
 		h3Transport.Close()
@@ -186,39 +195,72 @@ func (c *DefaultDialerClient) Close() error {
 	return nil
 }
 
+// WaitReadCloser hands the response body from the HTTP client to the
+// reader. Close may arrive before Set or while the body is being read.
 type WaitReadCloser struct {
 	Wait chan struct{}
 	io.ReadCloser
+
+	mu     sync.Mutex
+	closed bool
+	cancel context.CancelFunc
 }
 
 func (w *WaitReadCloser) Set(rc io.ReadCloser) {
+	if rc == nil {
+		_ = w.Close()
+		return
+	}
+	w.mu.Lock()
+	if w.closed || w.ReadCloser != nil {
+		w.mu.Unlock()
+		_ = rc.Close()
+		return
+	}
 	w.ReadCloser = rc
-	defer func() {
-		if recover() != nil {
-			rc.Close()
-		}
-	}()
-	close(w.Wait)
+	if w.Wait != nil {
+		close(w.Wait)
+	}
+	w.mu.Unlock()
 }
 
 func (w *WaitReadCloser) Read(b []byte) (int, error) {
-	if w.ReadCloser == nil {
-		if <-w.Wait; w.ReadCloser == nil {
-			return 0, io.ErrClosedPipe
+	w.mu.Lock()
+	if !w.closed && w.ReadCloser == nil {
+		if w.Wait == nil {
+			w.Wait = make(chan struct{})
 		}
+		wait := w.Wait
+		w.mu.Unlock()
+		<-wait
+		w.mu.Lock()
 	}
-	return w.ReadCloser.Read(b)
+	rc, closed := w.ReadCloser, w.closed
+	w.mu.Unlock()
+	if closed || rc == nil {
+		return 0, io.ErrClosedPipe
+	}
+	// Closing the stream must be able to interrupt a blocked body read.
+	return rc.Read(b)
 }
 
 func (w *WaitReadCloser) Close() error {
-	if w.ReadCloser != nil {
-		return w.ReadCloser.Close()
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil
 	}
-	defer func() {
-		if recover() != nil && w.ReadCloser != nil {
-			w.ReadCloser.Close()
-		}
-	}()
-	close(w.Wait)
+	w.closed = true
+	rc := w.ReadCloser
+	if rc == nil && w.Wait != nil {
+		close(w.Wait)
+	}
+	w.mu.Unlock()
+	if w.cancel != nil {
+		w.cancel()
+	}
+	if rc != nil {
+		return rc.Close()
+	}
 	return nil
 }

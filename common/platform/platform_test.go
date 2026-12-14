@@ -45,6 +45,10 @@ func TestEnvFlag(t *testing.T) {
 }
 
 func TestGetAssetLocation(t *testing.T) {
+	for _, key := range []string{AssetLocation, NormalizeEnvName(AssetLocation), "V2RAY_LOCATION_ASSET"} {
+		t.Setenv(key, "")
+		common.Must(os.Unsetenv(key))
+	}
 	exec, err := os.Executable()
 	common.Must(err)
 
@@ -53,7 +57,14 @@ func TestGetAssetLocation(t *testing.T) {
 		t.Error("asset dir: ", loc, " not in ", exec)
 	}
 
-	os.Setenv("xray.location.asset", "/xray")
+	for _, key := range []string{"V2RAY_LOCATION_ASSET", NormalizeEnvName(AssetLocation), AssetLocation} {
+		dir := t.TempDir()
+		t.Setenv(key, dir)
+		if got := GetAssetLocation("missing.dat"); got != filepath.Join(dir, "missing.dat") {
+			t.Fatalf("%s: %s", key, got)
+		}
+	}
+	t.Setenv("xray.location.asset", "/xray")
 	if runtime.GOOS == "windows" {
 		if v := GetAssetLocation("t"); v != "\\xray\\t" {
 			t.Error("asset loc: ", v)
